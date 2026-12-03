@@ -15,21 +15,24 @@ Outlook stays in the plan, but it is graded `host_limited`. The proposal
 authorization boundaries:
 
 - **Classic Outlook** — desktop automation through the Outlook Object
-  Model / MAPI/COM. It needs a locally installed Outlook and interactive
-  first-run consent, so this route has no unattended (headless) path.
+  Model / MAPI/COM. It needs a locally installed Outlook. Object Model
+  Guard prompts depend on the calling context, antivirus status and
+  administrator policy; see [Microsoft's security behavior](https://learn.microsoft.com/en-us/office/vba/outlook/how-to/security/security-behavior-of-the-outlook-object-model).
 - **New Outlook / cloud** — Microsoft Graph and Office.js / Outlook Web
-  Add-ins. This route does not use COM; the proposal treats it as the
-  headless option, but it has a different authorization boundary: an
-  Azure application registration and tenant admin consent, with
-  identities and permissions kept separate from the COM provider.
+  Add-ins. [New Outlook on Windows does not support COM or VSTO add-ins](https://learn.microsoft.com/en-us/office/dev/add-ins/outlook/outlook-add-ins-overview).
+  The proposal treats the cloud route as a headless option, with identities
+  and permissions separate from the COM provider. A Graph application
+  registration needs appropriate authorization: application permissions
+  require admin consent, while delegated consent depends on the
+  permission and tenant policy ([Microsoft Graph permissions](https://learn.microsoft.com/en-us/graph/permissions-overview)).
 
 Neither route is implemented in this placeholder, so no capability is
 claimed as available.
 
 The `host_limited` grade records a host limitation on the Classic Outlook
-COM route: a real Outlook COM session and interactive first-run consent
-cannot be exercised on a hosted CI runner, so that runtime acceptance has
-no unattended CI path. It is not a blanket CI exemption. This repository
+COM route: a real Outlook COM session and any required interactive prompts
+are not exercised on a hosted CI runner, so this project has no established
+unattended CI acceptance path. It is not a blanket CI exemption. This repository
 does run CI — `.github/workflows/docs-ci.yml` (markdown lint) and
 `.github/workflows/repo-contract.yml` (repository contract) check the
 documentation and static repository contract on every pull request, and
@@ -62,6 +65,10 @@ The proposal scope below remains the intended scope, subject to the
 - `outlook.calendar.prepare_event`
 - Classic Outlook → COM provider; New Outlook → Graph/Office.js provider
   (proposal §7, §19.4: identities and permissions kept separate)
+
+The proposal separates drafts from sending and requires confirmation for
+sending mail and creating or sending meeting invitations. These are project
+policy requirements, independent of any vendor security prompt.
 
 ## Upstream
 
