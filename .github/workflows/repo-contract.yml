@@ -6,8 +6,8 @@ name: Repo contract
 #
 # dcc-mcp-outlook is a placeholder repository with no package to build or test,
 # so this gate is the machine-checkable half of its CI evidence: no build
-# artifacts at the root, an AGENTS.md, and a root directory limited to the
-# org allowlist.
+# artifacts at the root and an AGENTS.md. The root allowlist is a strict-profile
+# rule and is not checked by this baseline profile.
 
 on:
   pull_request:
