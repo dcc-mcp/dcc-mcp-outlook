@@ -66,6 +66,14 @@ The proposal scope below remains the intended scope, subject to the
 - Classic Outlook → COM provider; New Outlook → Graph/Office.js provider
   (proposal §7, §19.4: identities and permissions kept separate)
 
+## DCC-CUA Desktop Route (Experimental)
+
+To support locally signed-in **New Outlook (`olk.exe`)**, **Classic Outlook (`OUTLOOK.EXE`)**, and **Outlook Web** without requiring COM/VSTO or Microsoft Graph tenant admin consent, this repository now includes a declarative DCC-CUA profile package, agent skill, and single-session draft/reply driver:
+
+- `profiles/outlook/` — installable DCC-CUA semantic profile (`dcc-cua profile validate profiles/outlook`)
+- `skills/dcc-outlook-cua/SKILL.md` — agent workflow enforcing single persistent sessions (continuous Swarm Companion presence), line-by-line Unicode typing (`delay_ms=25`), and draft-before-send boundaries
+- `scripts/outlook_cua_reply.py` — single-session `dcc-cua host-jsonl` driver (defaults to draft-only; requires explicit `--send` to send)
+
 The proposal separates drafts from sending and requires confirmation for
 sending mail and creating or sending meeting invitations. These are project
 policy requirements, independent of any vendor security prompt.
