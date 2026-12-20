@@ -56,9 +56,17 @@ consent.
 ## Quick Usage
 
 ```bash
-# 1. Inspect the active Outlook window and draft a reply (safe default, does NOT send):
-python scripts/outlook_cua_reply.py --body-file reply.txt --draft-only
+# 1. Inspect the active desktop Outlook window and draft a reply (safe default, does NOT send):
+python scripts/outlook_cua_reply.py --pid 1234 --hwnd 5678 --body-file reply.txt
 
-# 2. After visual verification and explicit user approval, send:
-python scripts/outlook_cua_reply.py --body-file reply.txt --send
+# 2. Keep that same session open, inspect the saved draft, and explicitly approve
+#    the prompt before the driver clicks Send and verifies the sent status:
+python scripts/outlook_cua_reply.py --pid 1234 --hwnd 5678 --body-file reply.txt --send
 ```
+
+The `--send` command pauses after saving the draft so the operator can inspect
+that exact draft and confirm it. It then sends within the same persistent
+session; a second invocation must not recreate and immediately send the reply.
+The driver currently targets desktop `olk.exe` and `OUTLOOK.EXE` windows. For
+Outlook Web, use a DCC-CUA browser session that supplies the exact tab binding;
+the desktop driver does not discover browser windows.

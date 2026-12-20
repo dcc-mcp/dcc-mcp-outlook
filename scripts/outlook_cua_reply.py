@@ -12,16 +12,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
 
 DEFAULT_ENDPOINT = r"\\.\pipe\dcc-cua-v1-session-1"
 
 
-def resolve_cua_bin(explicit: str | None) -> str:
+def resolve_cua_bin(explicit: Optional[str]) -> str:
     if explicit:
         return explicit
     local_bin = Path(os.path.expandvars(r"%LOCALAPPDATA%\dcc-mcp\bin\dcc-cua.exe"))
@@ -36,7 +39,7 @@ def resolve_cua_bin(explicit: str | None) -> str:
 class PersistentCuaSession:
     """Persistent `dcc-cua host-jsonl` client keeping one Swarm Companion alive."""
 
-    def __init__(self, cua_bin: str, endpoint: str, output_dir: Path) -> None:
+    def __init__(self, cua_bin: str, endpoint: str, output_dir: Path, response_timeout: float = 30.0) -> None:
         output_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir = output_dir
         self.proc = subprocess.Popen(
@@ -48,21 +51,37 @@ class PersistentCuaSession:
             encoding="utf-8",
             bufsize=1,
         )
+        self.response_timeout = response_timeout
+        self._responses = queue.Queue()
+        self._reader = threading.Thread(target=self._read_responses, daemon=True)
+        self._reader.start()
         self.session_id = f"outlook-cua-{int(time.time())}"
         self.grant_id = f"grant-{self.session_id}"
-        self.window_capability: str | None = None
+        self.window_capability: Optional[str] = None
+
+    def _read_responses(self) -> None:
+        assert self.proc.stdout is not None
+        for line in self.proc.stdout:
+            try:
+                self._responses.put(json.loads(line))
+            except json.JSONDecodeError as exc:
+                self._responses.put(RuntimeError("invalid host-jsonl response: %s" % exc))
+        stderr = self.proc.stderr.read() if self.proc.stderr else ""
+        self._responses.put(RuntimeError("host-jsonl EOF: %s" % stderr.strip()))
 
     def send(self, method: str, params: dict) -> dict:
         assert self.proc.stdin is not None and self.proc.stdout is not None
         self.proc.stdin.write(json.dumps({"method": method, "params": params}, ensure_ascii=False) + "\n")
         self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
-        if not line:
-            stderr = self.proc.stderr.read() if self.proc.stderr else ""
-            raise RuntimeError(f"host-jsonl EOF during {method}: {stderr}")
-        return json.loads(line)
+        try:
+            response = self._responses.get(timeout=self.response_timeout)
+        except queue.Empty:
+            raise RuntimeError("host-jsonl response timed out during %s" % method)
+        if isinstance(response, RuntimeError):
+            raise RuntimeError("%s during %s" % (response, method))
+        return response
 
-    def discover_outlook_window(self) -> tuple[int, int, str]:
+    def discover_outlook_window(self) -> Tuple[int, int, str]:
         resp = self.send("list_windows", {"on_screen": True})
         windows = resp.get("windows") or []
         candidates = [
@@ -114,7 +133,7 @@ class PersistentCuaSession:
             },
         )
 
-    def snapshot(self, save_as: str | None = None, max_elements: int = 80) -> dict:
+    def snapshot(self, save_as: Optional[str] = None, max_elements: int = 80) -> dict:
         snap = self.send(
             "snapshot",
             {
@@ -127,6 +146,24 @@ class PersistentCuaSession:
         if save_as and snap.get("_dcc_cua_binary_output"):
             shutil.copy(snap["_dcc_cua_binary_output"], self.output_dir / save_as)
         return snap
+
+    def semantic_click(self, obs_id: str, target_id: str, intent: str = "navigate") -> dict:
+        return self.send(
+            "execute_action",
+            {
+                "session_id": self.session_id,
+                "task_grant_id": self.grant_id,
+                "window_capability": self.window_capability,
+                "observation_id": obs_id,
+                "action": {
+                    "input_kind": "semantic",
+                    "delivery_mode": "foreground",
+                    "intent": intent,
+                    "action": "click",
+                    "target_id": target_id,
+                },
+            },
+        )
 
     def click(self, obs_id: str, cs: dict, x: float, y: float, intent: str = "navigate") -> dict:
         return self.send(
@@ -171,14 +208,46 @@ class PersistentCuaSession:
     def close(self) -> None:
         try:
             if self.window_capability:
-                self.send("stop_session", {"session_id": self.session_id})
+                try:
+                    self.send("stop_session", {"session_id": self.session_id})
+                except RuntimeError:
+                    pass
         finally:
             if self.proc.stdin:
                 try:
                     self.proc.stdin.close()
                 except Exception:
                     pass
-            self.proc.wait(timeout=5)
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=2)
+
+
+def response_error(response: Dict[str, Any]) -> Optional[str]:
+    if response.get("error"):
+        return str(response["error"])
+    if str(response.get("type", "")).endswith(("_failed", "_error")):
+        return str(response)
+    return None
+
+
+def has_target(snapshot: Dict[str, Any], target_id: str, names: Tuple[str, ...] = ()) -> bool:
+    if isinstance(snapshot, dict):
+        if snapshot.get("id") == target_id or snapshot.get("target_id") == target_id:
+            return True
+        value = str(snapshot.get("name", snapshot.get("label", ""))).casefold()
+        if value and any(name.casefold() in value for name in names):
+            return True
+        return any(has_target(value, target_id, names) for value in snapshot.values())
+    if isinstance(snapshot, list):
+        return any(has_target(value, target_id, names) for value in snapshot)
+    return False
 
 
 def main() -> int:
@@ -202,6 +271,8 @@ def main() -> int:
         parser.error("Provide --body or --body-file")
 
     cua_bin = resolve_cua_bin(args.cua_bin)
+    if (args.pid is None) != (args.hwnd is None):
+        parser.error("--pid and --hwnd must be provided together")
     session = PersistentCuaSession(cua_bin, args.endpoint, args.output_dir)
     try:
         pid, hwnd = args.pid, args.hwnd
@@ -218,14 +289,16 @@ def main() -> int:
         obs0, cs0 = snap0["observation_id"], snap0["coordinate_space"]
 
         if not args.skip_reply_click:
-            # Bottom-left Reply button in New Outlook reading pane (proportional coords)
-            rx, ry = round(cs0["width"] * 0.285), round(cs0["height"] * 0.474)
-            r_reply = session.click(obs0, cs0, rx, ry, intent="navigate")
+            r_reply = session.semantic_click(obs0, "reply_button", intent="navigate")
             print("CLICK REPLY:", r_reply.get("type"), r_reply.get("error"))
+            if response_error(r_reply):
+                raise RuntimeError("reply action failed: %s" % response_error(r_reply))
             time.sleep(1.5)
 
         snap1 = session.snapshot("02_compose_open.png")
         obs1, cs1 = snap1["observation_id"], snap1["coordinate_space"]
+        if not has_target(snap1, "body_editor", ("message body", "邮件正文")):
+            raise RuntimeError("reply action was not verified: compose body editor not found")
 
         # Focus body editor
         bx, by = round(cs1["width"] * 0.351), round(cs1["height"] * 0.615)
@@ -237,6 +310,8 @@ def main() -> int:
         obs2 = snap2["observation_id"]
         r_type = session.type_streaming(obs2, body, delay_ms=args.delay_ms)
         print("TYPE STREAM:", r_type.get("type"), r_type.get("error"))
+        if response_error(r_type):
+            raise RuntimeError("body entry failed: %s" % response_error(r_type))
         time.sleep(0.6)
 
         snap3 = session.snapshot("03_drafted.png")
@@ -244,11 +319,16 @@ def main() -> int:
         print(f"Draft captured at {args.output_dir / '03_drafted.png'}")
 
         if args.send:
-            sx, sy = round(cs3["width"] * 0.263), round(cs3["height"] * 0.491)
-            r_send = session.click(obs3, cs3, sx, sy, intent="navigate")
+            print("Review 03_drafted.png and press Enter to confirm sending this draft.")
+            input()
+            r_send = session.semantic_click(obs3, "send_button", intent="navigate")
             print("CLICK SEND:", r_send.get("type"), r_send.get("error"))
+            if response_error(r_send):
+                raise RuntimeError("send action failed: %s" % response_error(r_send))
             time.sleep(2.5)
-            session.snapshot("04_sent.png")
+            sent_snapshot = session.snapshot("04_sent.png")
+            if not has_target(sent_snapshot, "sent_status", ("you replied on", "sent", "已发送", "你已在")):
+                raise RuntimeError("send was not verified: sent status was not found")
             print(f"Sent verification captured at {args.output_dir / '04_sent.png'}")
         return 0
     finally:
