@@ -1,0 +1,10 @@
+## Summary
+
+- Add the standard `dccmcp` installation and verification steps to the Outlook placeholder README.
+- Keep `dcc-mcp-cli` described as a compatibility executable, not a separate installation source.
+- State clearly that this repository does not yet ship an installable Outlook adapter or skill, and defer Phase 3 discovery commands until it does.
+
+## Validation
+
+- `docs_lint.py` reports no README findings.
+- `git diff --check` passes for the committed README change.
