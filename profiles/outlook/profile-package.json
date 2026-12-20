@@ -1,0 +1,14 @@
+{
+  "kind": "dcc-cua-profile-package",
+  "schema_version": 2,
+  "id": "outlook",
+  "version": "1.0.0",
+  "display_name": "Microsoft Outlook",
+  "description": "Declarative Microsoft Outlook profile covering New Outlook (olk.exe), Classic Outlook (OUTLOOK.EXE), and Outlook Web with draft-before-send confirmation boundaries.",
+  "license": "MIT",
+  "artifacts": [
+    {"type": "semantic_profile", "path": "profile.json"}
+  ],
+  "requires": {"dcc_cua": ">=1.24.0"},
+  "platforms": ["windows"]
+}
