@@ -19,9 +19,21 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_ENDPOINT = r"\\.\pipe\dcc-cua-v1-session-1"
+MIN_DELAY_MS = 0
+MAX_DELAY_MS = 200
+
+# dcc-cua's Windows UIA backend strips "ControlType." and emits native role
+# names (e.g. "Button", "Edit", "Document", "Text", "StatusBar").
+_ROLE_ALIASES = {
+    "button": frozenset({"button"}),
+    "textbox": frozenset({"textbox", "edit", "document"}),
+    "status": frozenset({"status", "statusbar", "text"}),
+}
+_PROFILE_PATH = Path(__file__).resolve().parents[1] / "profiles" / "outlook" / "profile.json"
+_SENT_STATUS_PREFIX_TARGETS = frozenset({"sent_status"})
 
 
 def resolve_cua_bin(explicit: Optional[str]) -> str:
@@ -99,7 +111,6 @@ class PersistentCuaSession:
         if not candidates:
             raise RuntimeError("No on-screen Microsoft Outlook window (olk.exe / outlook.exe) found")
         if len(candidates) > 1:
-            # Prefer a window whose title mentions Outlook
             titled = [w for w in candidates if "outlook" in str(w.get("title", "")).lower()]
             if len(titled) == 1:
                 candidates = titled
@@ -113,7 +124,6 @@ class PersistentCuaSession:
             "open_session",
             {
                 "session_id": self.session_id,
-                "target": {"pid": pid, "window_id": hwnd},
                 "grant": {
                     "task_grant_id": self.grant_id,
                     "application_label": "Outlook",
@@ -158,8 +168,9 @@ class PersistentCuaSession:
             binary_output = snap.get("_dcc_cua_binary_output")
             if not binary_output or not Path(binary_output).is_file():
                 raise RuntimeError("snapshot did not produce binary output for %s" % save_as)
-            shutil.copy(binary_output, self.output_dir / save_as)
-            if not (self.output_dir / save_as).is_file():
+            destination = self.output_dir / save_as
+            shutil.copy(binary_output, destination)
+            if not destination.is_file():
                 raise RuntimeError("failed to save snapshot %s" % save_as)
         return snap
 
@@ -177,42 +188,18 @@ class PersistentCuaSession:
             action["element_index"] = element["element_index"]
         else:
             raise RuntimeError("semantic target %r has no element_token or element_index" % target_id)
-        if element.get("accessibility_state_id") is not None:
-            action["accessibility_state_id"] = element["accessibility_state_id"]
-        response = self.send(
-            "execute_action",
-            {
-                "session_id": self.session_id,
-                "task_grant_id": self.grant_id,
-                "window_capability": self.window_capability,
-                "observation_id": snapshot["observation_id"],
-                "action": action,
-            },
-        )
+        params: Dict[str, Any] = {
+            "session_id": self.session_id,
+            "task_grant_id": self.grant_id,
+            "window_capability": self.window_capability,
+            "observation_id": snapshot["observation_id"],
+            "action": action,
+        }
+        state_id = snapshot.get("accessibility_state_id")
+        if state_id:
+            params["accessibility_state_id"] = state_id
+        response = self.send("execute_action", params)
         _raise_response_error(response, "semantic_click")
-        return response
-
-    def click(self, obs_id: str, cs: dict, x: float, y: float, intent: str = "navigate") -> dict:
-        response = self.send(
-            "execute_action",
-            {
-                "session_id": self.session_id,
-                "task_grant_id": self.grant_id,
-                "window_capability": self.window_capability,
-                "observation_id": obs_id,
-                "action": {
-                    "input_kind": "raw_input",
-                    "delivery_mode": "foreground",
-                    "intent": intent,
-                    "action": "click",
-                    "x": x,
-                    "y": y,
-                    "observation_width": cs["width"],
-                    "observation_height": cs["height"],
-                },
-            },
-        )
-        _raise_response_error(response, "click")
         return response
 
     def type_streaming(self, obs_id: str, text: str, delay_ms: int = 25) -> dict:
@@ -280,15 +267,14 @@ def response_error(response: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _elements(snapshot: Dict[str, Any]) -> list:
+def _elements(snapshot: Dict[str, Any]) -> List[Dict[str, Any]]:
     root = snapshot.get("root", {})
     elements = root.get("elements", []) if isinstance(root, dict) else []
-    return elements if isinstance(elements, list) else []
+    return [element for element in elements if isinstance(element, dict)] if isinstance(elements, list) else []
 
 
 def _target_spec(target_id: str) -> Tuple[str, Tuple[str, ...]]:
-    profile_path = Path(__file__).resolve().parents[1] / "profiles" / "outlook" / "profile.json"
-    profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    profile = json.loads(_PROFILE_PATH.read_text(encoding="utf-8"))
     for surface in profile.get("surfaces", []):
         for target in surface.get("targets", []):
             if target.get("id") == target_id:
@@ -299,18 +285,40 @@ def _target_spec(target_id: str) -> Tuple[str, Tuple[str, ...]]:
     return "", ()
 
 
-def resolve_target(snapshot: Dict[str, Any], target_id: str) -> Dict[str, Any]:
-    expected_role, names = _target_spec(target_id)
-    names = {name.casefold() for name in names}
+def _role_matches(expected_role: str, actual_role: str) -> bool:
+    expected = expected_role.strip().casefold()
+    actual = actual_role.strip().casefold()
+    if not expected:
+        return False
+    accepted = _ROLE_ALIASES.get(expected, frozenset({expected}))
+    return actual in accepted
+
+
+def _matching_elements(snapshot: Dict[str, Any], target_id: str) -> List[Dict[str, Any]]:
+    expected_role, raw_names = _target_spec(target_id)
+    names = {name.strip().casefold() for name in raw_names if name.strip()}
+    if not names:
+        return []
+    use_prefix = target_id in _SENT_STATUS_PREFIX_TARGETS
     matches = []
     for element in _elements(snapshot):
-        if not isinstance(element, dict):
+        role = str(element.get("role", ""))
+        if not _role_matches(expected_role, role):
             continue
-        role = str(element.get("role", "")).casefold()
-        value = str(element.get("name", element.get("label", ""))).casefold()
-        if (expected_role == role or expected_role == "status" and role in ("status", "text")) and \
-                any(name == value or name in value for name in names):
+        value = str(element.get("name", element.get("label", ""))).strip().casefold()
+        if not value:
+            continue
+        if use_prefix:
+            matched = any(value.startswith(prefix) for prefix in names)
+        else:
+            matched = value in names
+        if matched:
             matches.append(element)
+    return matches
+
+
+def resolve_target(snapshot: Dict[str, Any], target_id: str) -> Dict[str, Any]:
+    matches = _matching_elements(snapshot, target_id)
     if len(matches) != 1:
         raise RuntimeError("semantic target %r matched %d elements" % (target_id, len(matches)))
     return matches[0]
@@ -322,6 +330,70 @@ def has_target(snapshot: Dict[str, Any], target_id: str) -> bool:
         return True
     except RuntimeError:
         return False
+
+
+def is_target_focused(snapshot: Dict[str, Any], target_id: str) -> bool:
+    element = resolve_target(snapshot, target_id)
+    if element.get("focused") is True:
+        return True
+    root = snapshot.get("root")
+    if not isinstance(root, dict):
+        return False
+    focused_el = root.get("focused_element")
+    if isinstance(focused_el, dict):
+        token = element.get("element_token")
+        if token and focused_el.get("element_token") == token:
+            return True
+        identity = element.get("element_identity")
+        if identity and focused_el.get("element_identity") == identity:
+            return True
+    focus_rid = root.get("focus_runtime_id")
+    identity = element.get("element_identity")
+    if focus_rid is not None and focus_rid != "" and identity and str(focus_rid) == str(identity):
+        return True
+    return False
+
+
+def _element_fingerprint(element: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "element_identity": str(element.get("element_identity") or ""),
+        "automation_id": str(element.get("automation_id") or ""),
+        "name": str(element.get("name", element.get("label", ""))),
+        "value": element.get("value"),
+    }
+
+
+def _optional_target_fingerprint(snapshot: Dict[str, Any], target_id: str) -> Optional[Dict[str, Any]]:
+    matches = _matching_elements(snapshot, target_id)
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise RuntimeError("semantic target %r matched %d elements" % (target_id, len(matches)))
+    return _element_fingerprint(matches[0])
+
+
+def draft_signature(snapshot: Dict[str, Any]) -> Dict[str, Any]:
+    """Capture a cross-snapshot identity and content signature for the active draft."""
+    body_element = resolve_target(snapshot, "body_editor")
+    if body_element.get("value") is None:
+        raise RuntimeError("cannot verify reviewed draft before sending: body editor value is unavailable")
+    send_element = resolve_target(snapshot, "send_button")
+    return {
+        "target": snapshot.get("target"),
+        "body_editor": _element_fingerprint(body_element),
+        "send_button": _element_fingerprint(send_element),
+        "to_field": _optional_target_fingerprint(snapshot, "to_field"),
+        "subject_field": _optional_target_fingerprint(snapshot, "subject_field"),
+    }
+
+
+def verify_sent(snapshot: Dict[str, Any]) -> Tuple[bool, str]:
+    """Verify the compose pane closed and an explicit reply-confirmation status is present."""
+    if _matching_elements(snapshot, "send_button") or _matching_elements(snapshot, "body_editor"):
+        return False, "compose pane is still open"
+    if not has_target(snapshot, "sent_status"):
+        return False, "sent confirmation status was not found (send state unknown)"
+    return True, "confirmed"
 
 
 def _raise_response_error(response: Dict[str, Any], method: str) -> None:
@@ -344,15 +416,19 @@ def main() -> int:
     parser.add_argument("--send", action="store_true", help="Click Send after drafting (default is draft-only)")
     args = parser.parse_args()
 
+    if not (MIN_DELAY_MS <= args.delay_ms <= MAX_DELAY_MS):
+        parser.error("--delay-ms must be between %d and %d" % (MIN_DELAY_MS, MAX_DELAY_MS))
+
     body = args.body
     if args.body_file:
         body = args.body_file.read_text(encoding="utf-8")
     if not body:
         parser.error("Provide --body or --body-file")
 
-    cua_bin = resolve_cua_bin(args.cua_bin)
     if (args.pid is None) != (args.hwnd is None):
         parser.error("--pid and --hwnd must be provided together")
+
+    cua_bin = resolve_cua_bin(args.cua_bin)
     session = PersistentCuaSession(cua_bin, args.endpoint, args.output_dir)
     try:
         pid, hwnd = args.pid, args.hwnd
@@ -366,7 +442,6 @@ def main() -> int:
         time.sleep(0.4)
 
         snap0 = session.snapshot("01_initial.png")
-        obs0, cs0 = snap0["observation_id"], snap0["coordinate_space"]
 
         if not args.skip_reply_click:
             r_reply = session.semantic_click(snap0, "reply_button", intent="navigate")
@@ -376,16 +451,16 @@ def main() -> int:
             time.sleep(1.5)
 
         snap1 = session.snapshot("02_compose_open.png")
-        obs1, cs1 = snap1["observation_id"], snap1["coordinate_space"]
         if not has_target(snap1, "body_editor"):
             raise RuntimeError("reply action was not verified: compose body editor not found")
 
-        # Focus body editor
         r_focus = session.semantic_click(snap1, "body_editor", intent="ordinary_edit")
         print("CLICK BODY:", r_focus.get("type"), r_focus.get("error"))
         time.sleep(0.3)
 
         snap2 = session.snapshot()
+        if not is_target_focused(snap2, "body_editor"):
+            raise RuntimeError("body focus was not verified: compose body editor is not focused")
         obs2 = snap2["observation_id"]
         r_type = session.type_streaming(obs2, body, delay_ms=args.delay_ms)
         print("TYPE STREAM:", r_type.get("type"), r_type.get("error"))
@@ -397,17 +472,22 @@ def main() -> int:
         print(f"Draft captured at {session.output_dir / '03_drafted.png'}")
 
         if args.send:
+            reviewed_draft = draft_signature(snap3)
             print("Review the draft screenshot and press Enter to confirm sending this draft.")
             input()
             snap_send = session.snapshot()
+            current_draft = draft_signature(snap_send)
+            if current_draft != reviewed_draft:
+                raise RuntimeError("send aborted: active draft changed after confirmation")
             r_send = session.semantic_click(snap_send, "send_button", intent="navigate")
             print("CLICK SEND:", r_send.get("type"), r_send.get("error"))
             if response_error(r_send):
                 raise RuntimeError("send action failed: %s" % response_error(r_send))
             time.sleep(2.5)
             sent_snapshot = session.snapshot("04_sent.png")
-            if not has_target(sent_snapshot, "sent_status"):
-                raise RuntimeError("send was not verified: sent status was not found")
+            confirmed, reason = verify_sent(sent_snapshot)
+            if not confirmed:
+                raise RuntimeError("send was not verified: %s" % reason)
             print(f"Sent verification captured at {session.output_dir / '04_sent.png'}")
         return 0
     finally:

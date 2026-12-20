@@ -161,16 +161,16 @@
           "id": "sent_status",
           "label": "Replied status",
           "role": "status",
-          "names": ["You replied on", "Sent"],
+          "names": ["You replied on"],
           "localized_names": {
-            "zh-CN": ["你已在", "已发送"],
-            "zh-TW": ["您已於", "已傳送"],
-            "ja-JP": ["返信済み", "送信済み"],
-            "ko-KR": ["회신함", "보낸 편지함"],
-            "de-DE": ["Antwort gesendet", "Gesendet"],
-            "fr-FR": ["Réponse envoyée", "Envoyé"],
-            "es-ES": ["Respuesta enviada", "Enviado"],
-            "pt-BR": ["Resposta enviada", "Enviado"]
+            "zh-CN": ["你已在"],
+            "zh-TW": ["您已於"],
+            "ja-JP": ["返信済み"],
+            "ko-KR": ["회신함"],
+            "de-DE": ["Antwort gesendet"],
+            "fr-FR": ["Réponse envoyée"],
+            "es-ES": ["Respuesta enviada"],
+            "pt-BR": ["Resposta enviada"]
           },
           "supported_actions": ["inspect", "verify"]
         }
