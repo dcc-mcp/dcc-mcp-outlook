@@ -273,6 +273,35 @@ class SendConfirmationContractTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             driver.draft_signature(snap)
 
+    def test_draft_signature_rejects_missing_or_unreadable_to_field(self):
+        missing = self._compose_snapshot("obs-1", "state-1")
+        missing["root"]["elements"] = [
+            el for el in missing["root"]["elements"] if el.get("name") != "To"
+        ]
+        with self.assertRaisesRegex(RuntimeError, "semantic target 'to_field' matched 0 elements"):
+            driver.draft_signature(missing)
+
+        for value in (None, "", "   "):
+            with self.subTest(to_value=value):
+                snap = self._compose_snapshot("obs-1", "state-1", to=value)
+                with self.assertRaisesRegex(RuntimeError, "to field value is unavailable"):
+                    driver.draft_signature(snap)
+
+    def test_draft_signature_rejects_missing_or_unreadable_subject_field(self):
+        missing = self._compose_snapshot("obs-1", "state-1")
+        missing["root"]["elements"] = [
+            el for el in missing["root"]["elements"] if el.get("name") != "Subject"
+        ]
+        with self.assertRaisesRegex(RuntimeError, "semantic target 'subject_field' matched 0 elements"):
+            driver.draft_signature(missing)
+
+        snap = self._compose_snapshot("obs-1", "state-1", subject=None)
+        with self.assertRaisesRegex(RuntimeError, "subject field value is unavailable"):
+            driver.draft_signature(snap)
+
+        blank_subject = self._compose_snapshot("obs-1", "state-1", subject="")
+        self.assertEqual(driver.draft_signature(blank_subject)["subject_field"]["value"], "")
+
     def test_send_uses_fresh_observation_when_draft_matches(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -362,6 +391,76 @@ class SendConfirmationContractTests(unittest.TestCase):
 
             actions = [params["action"]["action"] for method, params in session.calls if method == "execute_action"]
             self.assertEqual(actions, ["click", "type_chars"])
+
+    def _assert_send_aborts(self, snap_draft, snap_after_confirm, error_regex):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            png = tmp_path / "shot.png"
+            png.write_bytes(b"ok")
+            snap_open = self._compose_snapshot("obs-open", "state-open", body_value="")
+            snap_focus = self._compose_snapshot("obs-focus", "state-focus", body_value="")
+            for s in (snap_open, snap_draft):
+                s["_dcc_cua_binary_output"] = str(png)
+
+            responses = [
+                {"type": "session_opened", "window_capability": "cap-1"},
+                {"type": "window_state_changed", "success": True, "status": "succeeded"},
+                snap_open,
+                snap_open,
+                {"type": "action_completed", "success": True, "status": "succeeded"},
+                snap_focus,
+                {"type": "action_completed", "success": True, "status": "succeeded"},
+                snap_draft,
+                snap_after_confirm,
+            ]
+            session = _make_session(tmp_path, responses)
+            session.close = mock.Mock()
+
+            argv = [
+                "outlook_cua_reply.py", "--pid", "100", "--hwnd", "200",
+                "--skip-reply-click", "--body", "Hello", "--send", "--output-dir", str(tmp_path),
+            ]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(driver, "resolve_cua_bin", return_value="dcc-cua"), \
+                 mock.patch.object(driver, "PersistentCuaSession", return_value=session), \
+                 mock.patch.object(driver.time, "sleep"), \
+                 mock.patch("builtins.input", return_value=""):
+                with self.assertRaisesRegex(RuntimeError, error_regex):
+                    driver.main()
+
+            actions = [params["action"]["action"] for method, params in session.calls if method == "execute_action"]
+            self.assertEqual(actions, ["click", "type_chars"])
+
+    def test_send_aborts_if_to_or_subject_changes_during_confirmation(self):
+        cases = (
+            ("to_changed", self._compose_snapshot("obs-fresh", "state-fresh", body_value="Hello", to="other@example.com")),
+            ("subject_changed", self._compose_snapshot("obs-fresh", "state-fresh", body_value="Hello", subject="Re: Other")),
+        )
+        for label, snap_switched in cases:
+            with self.subTest(case=label):
+                snap_draft = self._compose_snapshot("obs-draft", "state-draft", body_value="Hello")
+                self._assert_send_aborts(snap_draft, snap_switched, "active draft changed after confirmation")
+
+    def test_send_aborts_if_to_or_subject_unavailable_during_confirmation(self):
+        snap_missing_to = self._compose_snapshot("obs-fresh", "state-fresh", body_value="Hello")
+        snap_missing_to["root"]["elements"] = [
+            el for el in snap_missing_to["root"]["elements"] if el.get("name") != "To"
+        ]
+        snap_missing_subject = self._compose_snapshot("obs-fresh", "state-fresh", body_value="Hello")
+        snap_missing_subject["root"]["elements"] = [
+            el for el in snap_missing_subject["root"]["elements"] if el.get("name") != "Subject"
+        ]
+        cases = (
+            ("to_missing", snap_missing_to, "semantic target 'to_field' matched 0 elements"),
+            ("to_none", self._compose_snapshot("obs-fresh", "state-fresh", body_value="Hello", to=None), "to field value is unavailable"),
+            ("to_blank", self._compose_snapshot("obs-fresh", "state-fresh", body_value="Hello", to="   "), "to field value is unavailable"),
+            ("subject_missing", snap_missing_subject, "semantic target 'subject_field' matched 0 elements"),
+            ("subject_none", self._compose_snapshot("obs-fresh", "state-fresh", body_value="Hello", subject=None), "subject field value is unavailable"),
+        )
+        for label, snap_after, error_regex in cases:
+            with self.subTest(case=label):
+                snap_draft = self._compose_snapshot("obs-draft", "state-draft", body_value="Hello")
+                self._assert_send_aborts(snap_draft, snap_after, error_regex)
 
 
 if __name__ == "__main__":

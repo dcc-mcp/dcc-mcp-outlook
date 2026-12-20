@@ -363,27 +363,25 @@ def _element_fingerprint(element: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _optional_target_fingerprint(snapshot: Dict[str, Any], target_id: str) -> Optional[Dict[str, Any]]:
-    matches = _matching_elements(snapshot, target_id)
-    if not matches:
-        return None
-    if len(matches) != 1:
-        raise RuntimeError("semantic target %r matched %d elements" % (target_id, len(matches)))
-    return _element_fingerprint(matches[0])
-
-
 def draft_signature(snapshot: Dict[str, Any]) -> Dict[str, Any]:
     """Capture a cross-snapshot identity and content signature for the active draft."""
     body_element = resolve_target(snapshot, "body_editor")
     if body_element.get("value") is None:
         raise RuntimeError("cannot verify reviewed draft before sending: body editor value is unavailable")
+    to_element = resolve_target(snapshot, "to_field")
+    to_value = to_element.get("value")
+    if not isinstance(to_value, str) or not to_value.strip():
+        raise RuntimeError("cannot verify reviewed draft before sending: to field value is unavailable")
+    subject_element = resolve_target(snapshot, "subject_field")
+    if subject_element.get("value") is None:
+        raise RuntimeError("cannot verify reviewed draft before sending: subject field value is unavailable")
     send_element = resolve_target(snapshot, "send_button")
     return {
         "target": snapshot.get("target"),
         "body_editor": _element_fingerprint(body_element),
         "send_button": _element_fingerprint(send_element),
-        "to_field": _optional_target_fingerprint(snapshot, "to_field"),
-        "subject_field": _optional_target_fingerprint(snapshot, "subject_field"),
+        "to_field": _element_fingerprint(to_element),
+        "subject_field": _element_fingerprint(subject_element),
     }
 
 
