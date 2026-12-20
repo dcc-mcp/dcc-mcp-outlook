@@ -3,12 +3,10 @@
 Outlook adapter for the DCC-MCP ecosystem — thin application layer over
 [dcc-mcp-office](https://github.com/dcc-mcp/dcc-mcp-office).
 
-**Status: planned, not started — Phase 3, graded `host_limited`.** This
-repository is a placeholder created as part of the Office Automation
-Platform repo split (see
-`dcc-mcp-office/docs/adr/006-shared-office-core-split.md`). It implements
-no adapter capability yet; the scope below is a plan, not an available
-feature.
+**Status: Phase 3 planned; an experimental DCC-CUA route is included, while
+the formal Outlook adapter is not released.** This repository was created as
+part of the Office Automation Platform repo split (see
+`dcc-mcp-office/docs/adr/006-shared-office-core-split.md`).
 
 Outlook stays in the plan, but it is graded `host_limited`. The proposal
 (§7, §19.4) describes two routes with different capabilities and
@@ -26,8 +24,8 @@ authorization boundaries:
   require admin consent, while delegated consent depends on the
   permission and tenant policy ([Microsoft Graph permissions](https://learn.microsoft.com/en-us/graph/permissions-overview)).
 
-Neither route is implemented in this placeholder, so no capability is
-claimed as available.
+The formal COM and Graph adapter routes remain unimplemented, so no released
+adapter capability is claimed as available.
 
 The `host_limited` grade records a host limitation on the Classic Outlook
 COM route: a real Outlook COM session and any required interactive prompts
@@ -93,10 +91,11 @@ dccmcp describe <returned-tool-slug>
 dccmcp call <returned-tool-slug> --json '{}'
 ```
 
-This repository does not yet ship an installable Outlook adapter or skill. Once
-Phase 3 lands, use `dccmcp search` with the host type advertised by `dccmcp list`,
-then follow the returned next step and tool slug instead of assuming a tool name
-or host identifier. Do not install this placeholder as if it were a release.
+This repository does not yet ship a released Outlook adapter. Once Phase 3
+lands, use `dccmcp search` with the host type advertised by `dccmcp list`, then
+follow the returned next step and tool slug instead of assuming a tool name or
+host identifier. The experimental CUA route below is for local, explicitly
+bound sessions and is not a replacement for the planned adapter release.
 
 ## Scope (proposal §11.2)
 

@@ -47,7 +47,7 @@ consent.
      2,000 characters or when connected to an older host that does not support
      streaming `type_chars`.
 3. **Draft-before-send safety boundary**:
-   - Default to **draft-only** (`--draft-only`).
+   - Default to **draft-only** (omit `--send`).
    - Inspect a fresh screenshot of the drafted email (recipient, subject, body)
      before clicking **Send** (`发送` / `Send`).
    - Only send when explicitly authorized by the user, then verify the sent
@@ -56,11 +56,12 @@ consent.
 ## Quick Usage
 
 ```bash
-# 1. Inspect the active desktop Outlook window and draft a reply (safe default, does NOT send):
+# Draft only: inspect the active desktop Outlook window and prepare a reply:
 python scripts/outlook_cua_reply.py --pid 1234 --hwnd 5678 --body-file reply.txt
 
-# 2. Keep that same session open, inspect the saved draft, and explicitly approve
-#    the prompt before the driver clicks Send and verifies the sent status:
+# Send flow: inspect the draft, then explicitly approve the prompt before the
+# driver clicks Send and verifies the sent status. This is a separate invocation
+# and always creates a new single session:
 python scripts/outlook_cua_reply.py --pid 1234 --hwnd 5678 --body-file reply.txt --send
 ```
 

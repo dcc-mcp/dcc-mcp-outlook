@@ -9,3 +9,7 @@ default:
 # Verify the pinned VX and just toolchain.
 toolchain-ci:
     vx just@1.58 --version
+
+# Run the standard-library driver contract tests.
+test:
+    vx python -m unittest discover -s tests -v

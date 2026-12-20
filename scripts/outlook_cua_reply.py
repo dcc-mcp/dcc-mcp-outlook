@@ -15,9 +15,9 @@ import os
 import queue
 import shutil
 import subprocess
-import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -40,10 +40,11 @@ class PersistentCuaSession:
     """Persistent `dcc-cua host-jsonl` client keeping one Swarm Companion alive."""
 
     def __init__(self, cua_bin: str, endpoint: str, output_dir: Path, response_timeout: float = 30.0) -> None:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        self.output_dir = output_dir
+        self.session_id = "outlook-cua-%s" % uuid.uuid4().hex
+        self.output_dir = output_dir / self.session_id
+        self.output_dir.mkdir(parents=True, exist_ok=True)
         self.proc = subprocess.Popen(
-            [cua_bin, "host-jsonl", "--endpoint", endpoint, "--output-dir", str(output_dir)],
+            [cua_bin, "host-jsonl", "--endpoint", endpoint, "--output-dir", str(self.output_dir)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -55,7 +56,8 @@ class PersistentCuaSession:
         self._responses = queue.Queue()
         self._reader = threading.Thread(target=self._read_responses, daemon=True)
         self._reader.start()
-        self.session_id = f"outlook-cua-{int(time.time())}"
+        self._stderr_reader = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_reader.start()
         self.grant_id = f"grant-{self.session_id}"
         self.window_capability: Optional[str] = None
 
@@ -66,8 +68,12 @@ class PersistentCuaSession:
                 self._responses.put(json.loads(line))
             except json.JSONDecodeError as exc:
                 self._responses.put(RuntimeError("invalid host-jsonl response: %s" % exc))
-        stderr = self.proc.stderr.read() if self.proc.stderr else ""
-        self._responses.put(RuntimeError("host-jsonl EOF: %s" % stderr.strip()))
+        self._responses.put(RuntimeError("host-jsonl EOF"))
+
+    def _drain_stderr(self) -> None:
+        if self.proc.stderr:
+            for _ in self.proc.stderr:
+                pass
 
     def send(self, method: str, params: dict) -> dict:
         assert self.proc.stdin is not None and self.proc.stdout is not None
@@ -82,7 +88,8 @@ class PersistentCuaSession:
         return response
 
     def discover_outlook_window(self) -> Tuple[int, int, str]:
-        resp = self.send("list_windows", {"on_screen": True})
+        resp = self.send("list_windows", {"on_screen_only": True})
+        _raise_response_error(resp, "list_windows")
         windows = resp.get("windows") or []
         candidates = [
             w for w in windows
@@ -117,13 +124,14 @@ class PersistentCuaSession:
                 },
             },
         )
+        _raise_response_error(res, "open_session")
         if res.get("type") != "session_opened":
             raise RuntimeError(f"open_session failed: {res}")
         self.window_capability = res["window_capability"]
         return res
 
     def activate(self) -> dict:
-        return self.send(
+        response = self.send(
             "change_window_state",
             {
                 "session_id": self.session_id,
@@ -132,41 +140,60 @@ class PersistentCuaSession:
                 "operation": "activate",
             },
         )
+        _raise_response_error(response, "activate")
+        return response
 
-    def snapshot(self, save_as: Optional[str] = None, max_elements: int = 80) -> dict:
+    def snapshot(self, save_as: Optional[str] = None, max_nodes: int = 80) -> dict:
         snap = self.send(
             "snapshot",
             {
                 "session_id": self.session_id,
                 "task_grant_id": self.grant_id,
                 "window_capability": self.window_capability,
-                "max_elements": max_elements,
+                "max_nodes": max_nodes,
             },
         )
-        if save_as and snap.get("_dcc_cua_binary_output"):
-            shutil.copy(snap["_dcc_cua_binary_output"], self.output_dir / save_as)
+        _raise_response_error(snap, "snapshot")
+        if save_as:
+            binary_output = snap.get("_dcc_cua_binary_output")
+            if not binary_output or not Path(binary_output).is_file():
+                raise RuntimeError("snapshot did not produce binary output for %s" % save_as)
+            shutil.copy(binary_output, self.output_dir / save_as)
+            if not (self.output_dir / save_as).is_file():
+                raise RuntimeError("failed to save snapshot %s" % save_as)
         return snap
 
-    def semantic_click(self, obs_id: str, target_id: str, intent: str = "navigate") -> dict:
-        return self.send(
+    def semantic_click(self, snapshot: Dict[str, Any], target_id: str, intent: str = "navigate") -> dict:
+        element = resolve_target(snapshot, target_id)
+        action = {
+            "input_kind": "semantic",
+            "delivery_mode": "foreground",
+            "intent": intent,
+            "action": "click",
+        }
+        if element.get("element_token"):
+            action["element_token"] = element["element_token"]
+        elif element.get("element_index") is not None:
+            action["element_index"] = element["element_index"]
+        else:
+            raise RuntimeError("semantic target %r has no element_token or element_index" % target_id)
+        if element.get("accessibility_state_id") is not None:
+            action["accessibility_state_id"] = element["accessibility_state_id"]
+        response = self.send(
             "execute_action",
             {
                 "session_id": self.session_id,
                 "task_grant_id": self.grant_id,
                 "window_capability": self.window_capability,
-                "observation_id": obs_id,
-                "action": {
-                    "input_kind": "semantic",
-                    "delivery_mode": "foreground",
-                    "intent": intent,
-                    "action": "click",
-                    "target_id": target_id,
-                },
+                "observation_id": snapshot["observation_id"],
+                "action": action,
             },
         )
+        _raise_response_error(response, "semantic_click")
+        return response
 
     def click(self, obs_id: str, cs: dict, x: float, y: float, intent: str = "navigate") -> dict:
-        return self.send(
+        response = self.send(
             "execute_action",
             {
                 "session_id": self.session_id,
@@ -185,25 +212,35 @@ class PersistentCuaSession:
                 },
             },
         )
+        _raise_response_error(response, "click")
+        return response
 
     def type_streaming(self, obs_id: str, text: str, delay_ms: int = 25) -> dict:
-        return self.send(
-            "execute_action",
-            {
-                "session_id": self.session_id,
-                "task_grant_id": self.grant_id,
-                "window_capability": self.window_capability,
-                "observation_id": obs_id,
-                "action": {
-                    "input_kind": "raw_input",
-                    "delivery_mode": "foreground",
-                    "intent": "ordinary_edit",
-                    "action": "type_chars",
-                    "text": text,
-                    "delay_ms": delay_ms,
+        previous_timeout = self.response_timeout
+        self.response_timeout = max(previous_timeout, len(text) * delay_ms / 1000.0 + 10.0)
+        try:
+            response = self.send(
+                "execute_action",
+                {
+                    "session_id": self.session_id,
+                    "task_grant_id": self.grant_id,
+                    "window_capability": self.window_capability,
+                    "observation_id": obs_id,
+                    "action": {
+                        "input_kind": "raw_input",
+                        "delivery_mode": "foreground",
+                        "intent": "ordinary_edit",
+                        "action": "type_chars",
+                        "type_chars_only": True,
+                        "text": text,
+                        "delay_ms": delay_ms,
+                    },
                 },
-            },
-        )
+            )
+        finally:
+            self.response_timeout = previous_timeout
+        _raise_response_error(response, "type_chars")
+        return response
 
     def close(self) -> None:
         try:
@@ -230,24 +267,67 @@ class PersistentCuaSession:
 
 
 def response_error(response: Dict[str, Any]) -> Optional[str]:
-    if response.get("error"):
-        return str(response["error"])
+    if response.get("error") or response.get("type") == "error":
+        return str(response.get("message") or response.get("error") or response)
+    if response.get("code"):
+        return "%s: %s" % (response["code"], response.get("message", response))
+    if response.get("success") is False:
+        return str(response)
+    if "status" in response and response["status"] not in (None, "succeeded"):
+        return str(response)
     if str(response.get("type", "")).endswith(("_failed", "_error")):
         return str(response)
     return None
 
 
-def has_target(snapshot: Dict[str, Any], target_id: str, names: Tuple[str, ...] = ()) -> bool:
-    if isinstance(snapshot, dict):
-        if snapshot.get("id") == target_id or snapshot.get("target_id") == target_id:
-            return True
-        value = str(snapshot.get("name", snapshot.get("label", ""))).casefold()
-        if value and any(name.casefold() in value for name in names):
-            return True
-        return any(has_target(value, target_id, names) for value in snapshot.values())
-    if isinstance(snapshot, list):
-        return any(has_target(value, target_id, names) for value in snapshot)
-    return False
+def _elements(snapshot: Dict[str, Any]) -> list:
+    root = snapshot.get("root", {})
+    elements = root.get("elements", []) if isinstance(root, dict) else []
+    return elements if isinstance(elements, list) else []
+
+
+def _target_spec(target_id: str) -> Tuple[str, Tuple[str, ...]]:
+    profile_path = Path(__file__).resolve().parents[1] / "profiles" / "outlook" / "profile.json"
+    profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    for surface in profile.get("surfaces", []):
+        for target in surface.get("targets", []):
+            if target.get("id") == target_id:
+                names = list(target.get("names", []))
+                for localized in target.get("localized_names", {}).values():
+                    names.extend(localized)
+                return target.get("role", ""), tuple(names)
+    return "", ()
+
+
+def resolve_target(snapshot: Dict[str, Any], target_id: str) -> Dict[str, Any]:
+    expected_role, names = _target_spec(target_id)
+    names = {name.casefold() for name in names}
+    matches = []
+    for element in _elements(snapshot):
+        if not isinstance(element, dict):
+            continue
+        role = str(element.get("role", "")).casefold()
+        value = str(element.get("name", element.get("label", ""))).casefold()
+        if (expected_role == role or expected_role == "status" and role in ("status", "text")) and \
+                any(name == value or name in value for name in names):
+            matches.append(element)
+    if len(matches) != 1:
+        raise RuntimeError("semantic target %r matched %d elements" % (target_id, len(matches)))
+    return matches[0]
+
+
+def has_target(snapshot: Dict[str, Any], target_id: str) -> bool:
+    try:
+        resolve_target(snapshot, target_id)
+        return True
+    except RuntimeError:
+        return False
+
+
+def _raise_response_error(response: Dict[str, Any], method: str) -> None:
+    error = response_error(response)
+    if error:
+        raise RuntimeError("%s failed: %s" % (method, error))
 
 
 def main() -> int:
@@ -289,7 +369,7 @@ def main() -> int:
         obs0, cs0 = snap0["observation_id"], snap0["coordinate_space"]
 
         if not args.skip_reply_click:
-            r_reply = session.semantic_click(obs0, "reply_button", intent="navigate")
+            r_reply = session.semantic_click(snap0, "reply_button", intent="navigate")
             print("CLICK REPLY:", r_reply.get("type"), r_reply.get("error"))
             if response_error(r_reply):
                 raise RuntimeError("reply action failed: %s" % response_error(r_reply))
@@ -297,12 +377,11 @@ def main() -> int:
 
         snap1 = session.snapshot("02_compose_open.png")
         obs1, cs1 = snap1["observation_id"], snap1["coordinate_space"]
-        if not has_target(snap1, "body_editor", ("message body", "邮件正文")):
+        if not has_target(snap1, "body_editor"):
             raise RuntimeError("reply action was not verified: compose body editor not found")
 
         # Focus body editor
-        bx, by = round(cs1["width"] * 0.351), round(cs1["height"] * 0.615)
-        r_focus = session.click(obs1, cs1, bx, by, intent="ordinary_edit")
+        r_focus = session.semantic_click(snap1, "body_editor", intent="ordinary_edit")
         print("CLICK BODY:", r_focus.get("type"), r_focus.get("error"))
         time.sleep(0.3)
 
@@ -315,21 +394,21 @@ def main() -> int:
         time.sleep(0.6)
 
         snap3 = session.snapshot("03_drafted.png")
-        obs3, cs3 = snap3["observation_id"], snap3["coordinate_space"]
-        print(f"Draft captured at {args.output_dir / '03_drafted.png'}")
+        print(f"Draft captured at {session.output_dir / '03_drafted.png'}")
 
         if args.send:
-            print("Review 03_drafted.png and press Enter to confirm sending this draft.")
+            print("Review the draft screenshot and press Enter to confirm sending this draft.")
             input()
-            r_send = session.semantic_click(obs3, "send_button", intent="navigate")
+            snap_send = session.snapshot()
+            r_send = session.semantic_click(snap_send, "send_button", intent="navigate")
             print("CLICK SEND:", r_send.get("type"), r_send.get("error"))
             if response_error(r_send):
                 raise RuntimeError("send action failed: %s" % response_error(r_send))
             time.sleep(2.5)
             sent_snapshot = session.snapshot("04_sent.png")
-            if not has_target(sent_snapshot, "sent_status", ("you replied on", "sent", "已发送", "你已在")):
+            if not has_target(sent_snapshot, "sent_status"):
                 raise RuntimeError("send was not verified: sent status was not found")
-            print(f"Sent verification captured at {args.output_dir / '04_sent.png'}")
+            print(f"Sent verification captured at {session.output_dir / '04_sent.png'}")
         return 0
     finally:
         session.close()
